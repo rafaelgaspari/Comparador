@@ -1,4 +1,4 @@
-name: Gerar APK
+name: Gerar APK Pechincheiro
 
 on:
   push:
@@ -32,8 +32,23 @@ jobs:
       - name: Ajustar permissoes e versao minima do Android
         run: |
           MANIFEST=android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CAMERA"/>\n    <application#' "$MANIFEST"
-          sed -i 's#android:label="[^"]*"#android:label="Comparador"#' "$MANIFEST"
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CAMERA"/>\n    <uses-permission android:name="android.permission.VIBRATE"/>\n    <application#' "$MANIFEST"
+          sed -i 's#android:label="[^"]*"#android:label="Pechincheiro"#' "$MANIFEST"
+          sed -i 's#android:icon="[^"]*"#android:icon="@drawable/pechincheiro_icon"#' "$MANIFEST"
+          mkdir -p android/app/src/main/res/drawable
+          cat > android/app/src/main/res/drawable/pechincheiro_icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#0D6B42" android:pathData="M0,0h108v108h-108z"/>
+            <path android:fillColor="#22A867" android:pathData="M0,0h108v48c-21,13 -45,20 -72,18c-14,-1 -26,-5 -36,-11z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M25,39h58l-6,42h-46z"/>
+            <path android:fillColor="#0D6B42" android:pathData="M38,39c0,-13 7,-22 16,-22s16,9 16,22h-7c0,-9 -4,-15 -9,-15s-9,6 -9,15z"/>
+            <path android:fillColor="#0D6B42" android:pathData="M39,50h4v22h-4zM47,50h7v22h-7zM58,50h4v22h-4zM67,50h3v22h-3z"/>
+            <path android:fillColor="#FFD54F" android:pathData="M76,14a13,13 0,1 0,0,26a13,13 0,1 0,0,-26z"/>
+            <path android:fillColor="#0D6B42" android:pathData="M74,19h4v15h-4zM70,23h12v4h-12z"/>
+          </vector>
+          EOF
           for f in android/app/build.gradle android/app/build.gradle.kts; do
             if [ -f "$f" ]; then sed -i 's/flutter\.minSdkVersion/24/' "$f"; fi
           done
@@ -63,12 +78,12 @@ jobs:
       - name: Guardar APK (aba Actions)
         uses: actions/upload-artifact@v4
         with:
-          name: comparador-apk
+          name: pechincheiro-apk
           path: build/app/outputs/flutter-apk/app-release.apk
 
       - name: Publicar APK (aba Releases)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ github.run_number }}
-          name: Comparador APK ${{ github.run_number }}
+          name: Pechincheiro APK ${{ github.run_number }}
           files: build/app/outputs/flutter-apk/app-release.apk
