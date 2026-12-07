@@ -617,25 +617,127 @@ class WebScraper {
 }
 
 // ---------------------------------------------------------------------------
-// Código de barras -> nome do produto (Open Food Facts), usado só como reserva
+// Código de barras -> identificação do produto
 // ---------------------------------------------------------------------------
 
-Future<String?> lookupEanName(String ean) async {
+String _onlyDigits(String value) => value.replaceAll(RegExp(r'\D'), '');
+
+/// Valida o dígito verificador de GTIN-8, UPC-A, EAN-13 e GTIN-14.
+bool _validGtin(String value) {
+  final code = _onlyDigits(value);
+  if (![8, 12, 13, 14].contains(code.length)) return false;
+  var sum = 0;
+  var weight = 3;
+  for (var i = code.length - 2; i >= 0; i--) {
+    sum += int.parse(code[i]) * weight;
+    weight = weight == 3 ? 1 : 3;
+  }
+  final check = (10 - (sum % 10)) % 10;
+  return check == int.parse(code[code.length - 1]);
+}
+
+/// Converte UPC-E (8 dígitos) para UPC-A (12 dígitos), que é mais aceito
+/// pelas bases de produtos e pelas buscas dos supermercados.
+String? _expandUpcE(String value) {
+  final code = _onlyDigits(value);
+  if (code.length != 8) return null;
+  final ns = code[0];
+  final d = code.substring(1, 7);
+  final check = code[7];
+  late String body;
+  switch (d[5]) {
+    case '0':
+    case '1':
+    case '2':
+      body = '$ns${d.substring(0, 2)}${d[5]}0000${d.substring(2, 5)}';
+      break;
+    case '3':
+      body = '$ns${d.substring(0, 3)}00000${d.substring(3, 5)}';
+      break;
+    case '4':
+      body = '$ns${d.substring(0, 4)}00000${d[4]}';
+      break;
+    default:
+      body = '$ns${d.substring(0, 5)}0000${d[5]}';
+  }
+  final expanded = '$body$check';
+  return _validGtin(expanded) ? expanded : null;
+}
+
+List<String> _barcodeVariants(String value) {
+  final code = _onlyDigits(value);
+  final out = <String>[];
+  void add(String v) {
+    if (v.isNotEmpty && !out.contains(v)) out.add(v);
+  }
+
+  add(code);
+  if (code.length == 12) add('0$code');
+  if (code.length == 13 && code.startsWith('0')) add(code.substring(1));
+  if (code.length == 14 && code.startsWith('0')) add(code.substring(1));
+  return out;
+}
+
+String? _productNameFromJson(dynamic j) {
+  if (j is! Map || j['status'] != 1) return null;
+  final p = j['product'];
+  if (p is! Map) return null;
+  final pt = (p['product_name_pt'] ?? '').toString().trim();
+  final common = (p['product_name'] ?? '').toString().trim();
+  var name = pt.isNotEmpty ? pt : common;
+  if (name.isEmpty) return null;
+  final brand = (p['brands'] ?? '').toString().split(',').first.trim();
+  final quantity = (p['quantity'] ?? '').toString().trim();
+  final normalized = _norm(name);
+  if (brand.isNotEmpty && !normalized.contains(_norm(brand))) {
+    name = '$brand $name';
+  }
+  if (quantity.isNotEmpty && !_norm(name).contains(_norm(quantity))) {
+    name = '$name $quantity';
+  }
+  return name.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+Future<String?> _lookupOneCode(String host, String code) async {
   try {
     final r = await http.get(
-      Uri.parse(
-          'https://world.openfoodfacts.org/api/v2/product/$ean.json?fields=product_name,brands,quantity'),
-      headers: {'User-Agent': 'ComparadorMercado/1.0'},
-    ).timeout(const Duration(seconds: 8));
+      Uri.parse('https://$host/api/v2/product/$code.json?fields='
+          'product_name_pt,product_name,brands,quantity'),
+      headers: {'User-Agent': 'ComparadorMercado/1.1'},
+    ).timeout(const Duration(seconds: 5));
     if (r.statusCode != 200) return null;
-    final j = jsonDecode(utf8.decode(r.bodyBytes));
-    if (j is! Map || j['status'] != 1) return null;
-    final p = j['product'];
-    if (p is! Map) return null;
-    final name = (p['product_name'] ?? '').toString().trim();
-    if (name.isEmpty) return null;
-    final brand = (p['brands'] ?? '').toString().split(',').first.trim();
-    return brand.isEmpty ? name : '$name $brand';
+    return _productNameFromJson(jsonDecode(utf8.decode(r.bodyBytes)));
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<String?> _lookupOnProductBase(String host, List<String> codes) async {
+  final results = await Future.wait([
+    for (final code in codes) _lookupOneCode(host, code),
+  ]);
+  for (final name in results) {
+    if (name != null) return name;
+  }
+  return null;
+}
+
+/// Procura primeiro na base de alimentos e, se necessário, também nas bases
+/// de higiene/beleza, produtos gerais e produtos para animais.
+Future<String?> lookupEanName(String ean) async {
+  final codes = _barcodeVariants(ean);
+  try {
+    final food = await _lookupOnProductBase('world.openfoodfacts.org', codes);
+    if (food != null) return food;
+    final others = await Future.wait([
+      _lookupOnProductBase('world.openbeautyfacts.org', codes),
+      _lookupOnProductBase('world.openproductsfacts.org', codes),
+      _lookupOnProductBase('world.openpetfoodfacts.org', codes),
+    ]);
+    for (final name in others) {
+      if (name != null) return name;
+    }
+    return null;
   } catch (_) {
     return null;
   }
@@ -1346,7 +1448,12 @@ class _HomePageState extends State<HomePage> {
     }
     scored.sort((a, b) {
       final c = b.value.compareTo(a.value);
-      return c != 0 ? c : a.key.compareTo(b.key);
+      if (c != 0) return c;
+      final ai = r.items[a.key];
+      final bi = r.items[b.key];
+      if (ai.unavailable != bi.unavailable) return ai.unavailable ? 1 : -1;
+      final p = ai.price.compareTo(bi.price);
+      return p != 0 ? p : a.key.compareTo(b.key);
     });
     return [for (final e in scored) r.items[e.key]];
   }
@@ -1473,22 +1580,41 @@ class _HomePageState extends State<HomePage> {
       _view = 0;
     });
     _q.text = code;
-    final nameFuture = lookupEanName(code);
-    final total = await _search(code);
-    final name = await nameFuture;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+      duration: Duration(seconds: 2),
+      content: Text('Código confirmado. Identificando o produto...'),
+    ));
+    final name = await lookupEanName(code);
     if (!mounted) return;
     setState(() => _scanName = name);
-    if (total == 0) {
-      if (name != null) {
+    if (name != null) {
+      // O nome, a marca e o tamanho permitem filtrar resultados sem relação.
+      // Pesquisar apenas os dígitos fazia alguns sites devolverem qualquer item.
+      _q.text = name;
+      await _search(name);
+      if (!mounted) return;
+      final relevant = kStores.fold<int>(0, (n, s) => n + _visible(s).length);
+      if (relevant == 0) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('Código sem resultado. Buscando por nome: $name')));
-        _q.text = name;
-        await _search(name);
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                'Nenhum mercado achou esse código. Tente digitar o nome do produto.')));
+          content: Text('Produto identificado como "$name", mas nenhum resultado '
+              'parecido foi encontrado nos mercados.'),
+          action: SnackBarAction(
+            label: 'Buscar código',
+            onPressed: () {
+              _q.text = code;
+              _search(code);
+            },
+          ),
+        ));
       }
+    } else {
+      // Ainda tenta o código, mas não inventa um nome com o primeiro resultado.
+      await _search(code);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('O código é válido, mas o nome não foi encontrado nas bases '
+            'de produtos. Confira o resultado ou digite o nome.'),
+      ));
     }
   }
 
@@ -1522,14 +1648,6 @@ class _HomePageState extends State<HomePage> {
   void _openList() {
     Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => const ListPage()));
-  }
-
-  String? _guessName() {
-    for (final s in kStores) {
-      final v = _visible(s).where((i) => !i.unavailable);
-      if (v.isNotEmpty) return v.first.name;
-    }
-    return null;
   }
 
   /// Janela de quantidade: confirma e adiciona o produto na lista do mercado.
@@ -1762,10 +1880,9 @@ class _HomePageState extends State<HomePage> {
   Widget _productHeader() {
     final cs = Theme.of(context).colorScheme;
     final scanning = _scanCode != null;
-    final title =
-        scanning ? (_scanName ?? _guessName() ?? 'Código $_scanCode') : _query;
+    final title = scanning ? (_scanName ?? 'Código $_scanCode') : _query;
     final sub = scanning
-        ? 'Código lido: $_scanCode${_scanName == null ? ' · nome estimado pelos resultados' : ''}'
+        ? 'Código confirmado: $_scanCode${_scanName == null ? ' · nome não localizado na base' : ' · produto identificado antes da busca'}'
         : 'Resultados para a sua busca';
     return Card(
       color: cs.secondaryContainer,
@@ -1779,17 +1896,29 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 2),
             Text(title,
                 style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-            if (scanning && _scanName != null && _scanName != _query)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () {
-                    _q.text = _scanName!;
-                    _search(_scanName);
-                  },
-                  icon: const Icon(Icons.search, size: 18),
-                  label: const Text('Buscar pelo nome'),
-                ),
+            if (scanning)
+              Wrap(
+                spacing: 4,
+                children: [
+                  if (_scanName != null && _scanName != _query)
+                    TextButton.icon(
+                      onPressed: () {
+                        _q.text = _scanName!;
+                        _search(_scanName);
+                      },
+                      icon: const Icon(Icons.search, size: 18),
+                      label: const Text('Buscar pelo nome'),
+                    ),
+                  if (_scanCode != _query)
+                    TextButton.icon(
+                      onPressed: () {
+                        _q.text = _scanCode!;
+                        _search(_scanCode);
+                      },
+                      icon: const Icon(Icons.numbers, size: 18),
+                      label: const Text('Tentar pelo código'),
+                    ),
+                ],
               ),
           ],
         ),
@@ -2565,9 +2694,50 @@ class _ScanPageState extends State<ScanPage> {
       BarcodeFormat.upcA,
       BarcodeFormat.upcE,
     ],
-    detectionSpeed: DetectionSpeed.noDuplicates,
+    detectionSpeed: DetectionSpeed.unrestricted,
   );
   bool _done = false;
+  String? _candidate;
+  int _candidateHits = 0;
+  DateTime? _candidateAt;
+
+  String? _confirmedValue(Barcode barcode) {
+    var value = _onlyDigits(barcode.rawValue ?? '');
+    if (value.isEmpty) return null;
+    if (barcode.format == BarcodeFormat.upcE) {
+      value = _expandUpcE(value) ?? '';
+    }
+    if (!_validGtin(value)) return null;
+    return value;
+  }
+
+  void _detect(BarcodeCapture capture) {
+    if (_done) return;
+    final now = DateTime.now();
+    for (final barcode in capture.barcodes) {
+      final value = _confirmedValue(barcode);
+      if (value == null) continue;
+      final recent = _candidateAt != null &&
+          now.difference(_candidateAt!) < const Duration(seconds: 2);
+      if (_candidate == value && recent) {
+        _candidateHits++;
+      } else {
+        _candidate = value;
+        _candidateHits = 1;
+      }
+      _candidateAt = now;
+      if (mounted) setState(() {});
+      // Duas leituras iguais e um dígito verificador válido evitam aceitar
+      // um número incompleto ou lido de outro código ao fundo.
+      if (_candidateHits >= 2) {
+        _done = true;
+        _c.stop();
+        HapticFeedback.mediumImpact();
+        Navigator.of(context).pop(value);
+      }
+      break;
+    }
+  }
 
   @override
   void dispose() {
@@ -2587,49 +2757,85 @@ class _ScanPageState extends State<ScanPage> {
               onPressed: () => _c.toggleTorch()),
         ],
       ),
-      body: MobileScanner(
-        controller: _c,
-        errorBuilder: (context, error, child) {
-          final msg = error.errorDetails?.message ?? '';
-          return ColoredBox(
-            color: Theme.of(context).scaffoldBackgroundColor,
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.error_outline, size: 48),
-                    const SizedBox(height: 12),
-                    const Text('Não foi possível abrir a câmera',
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    SelectableText('Motivo: ${error.errorCode.name} $msg',
-                        textAlign: TextAlign.center),
-                    const SizedBox(height: 16),
-                    FilledButton(
-                        onPressed: () => openAppSettings(),
-                        child: const Text('Abrir configurações do app')),
-                    TextButton(
-                        onPressed: () => _c.start(),
-                        child: const Text('Tentar de novo')),
-                  ],
+      body: LayoutBuilder(
+        builder: (context, box) {
+          final scanWidth = box.maxWidth > 340 ? 300.0 : box.maxWidth - 40;
+          final scanRect = Rect.fromCenter(
+            center: Offset(box.maxWidth / 2, box.maxHeight / 2),
+            width: scanWidth,
+            height: 150,
+          );
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              MobileScanner(
+                controller: _c,
+                scanWindow: scanRect,
+                errorBuilder: (context, error, child) {
+                  final msg = error.errorDetails?.message ?? '';
+                  return ColoredBox(
+                    color: Theme.of(context).scaffoldBackgroundColor,
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.error_outline, size: 48),
+                            const SizedBox(height: 12),
+                            const Text('Não foi possível abrir a câmera',
+                                style: TextStyle(
+                                    fontSize: 16, fontWeight: FontWeight.w700)),
+                            const SizedBox(height: 8),
+                            SelectableText(
+                                'Motivo: ${error.errorCode.name} $msg',
+                                textAlign: TextAlign.center),
+                            const SizedBox(height: 16),
+                            FilledButton(
+                                onPressed: () => openAppSettings(),
+                                child: const Text('Abrir configurações do app')),
+                            TextButton(
+                                onPressed: () => _c.start(),
+                                child: const Text('Tentar de novo')),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+                onDetect: _detect,
+              ),
+              Positioned.fromRect(
+                rect: scanRect,
+                child: IgnorePointer(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.white, width: 3),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
                 ),
               ),
-            ),
+              Positioned(
+                left: 20,
+                right: 20,
+                bottom: 32,
+                child: Card(
+                  color: Colors.black.withOpacity(0.72),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      _candidate == null
+                          ? 'Centralize somente um código dentro do quadro e mantenha o celular firme.'
+                          : 'Confirmando ${_candidate!}...',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white, fontSize: 14),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           );
-        },
-        onDetect: (capture) {
-          if (_done) return;
-          for (final b in capture.barcodes) {
-            final v = b.rawValue;
-            if (v != null && v.isNotEmpty) {
-              _done = true;
-              HapticFeedback.mediumImpact();
-              Navigator.of(context).pop(v);
-              break;
-            }
-          }
         },
       ),
     );
