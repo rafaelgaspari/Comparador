@@ -1,7 +1,7 @@
-name: comparador
-description: Comparador de precos de supermercado (Good Bom, Tenda, Atacadao, Pague Menos)
+name: pechincheiro
+description: Pechincheiro - comparacao rapida de precos de supermercado por scanner
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
