@@ -547,17 +547,17 @@ class WebScraper {
     _navError = null;
     _loaded = Completer<void>();
     await controller.loadRequest(Uri.parse(store.searchUrl(q)));
-    await _loaded!.future.timeout(const Duration(seconds: 25), onTimeout: () {});
+    await _loaded!.future.timeout(const Duration(seconds: 14), onTimeout: () {});
     if (my != _gen) return null;
     if (_navError != null) throw Exception('Falha ao carregar o site: $_navError');
 
     final started = DateTime.now();
-    final end = started.add(const Duration(seconds: 22));
+    final end = started.add(const Duration(seconds: 12));
     ScrapeResult last = const ScrapeResult(items: []);
     var lastCount = -1;
     var stable = 0;
     while (DateTime.now().isBefore(end)) {
-      await Future.delayed(const Duration(milliseconds: 900));
+      await Future.delayed(const Duration(milliseconds: 450));
       if (my != _gen) return null;
       final r = await _extract();
       if (r == null) continue;
@@ -572,7 +572,7 @@ class WebScraper {
         lastCount = r.items.length;
         if (stable >= 1) break;
       } else if (r.noRes &&
-          DateTime.now().difference(started).inSeconds >= 9) {
+          DateTime.now().difference(started).inSeconds >= 4) {
         break;
       }
     }
@@ -620,10 +620,13 @@ class WebScraper {
 
 Future<String?> lookupEanName(String ean) async {
   try {
+    final prefs = await SharedPreferences.getInstance();
+    final cached = prefs.getString('ean_name_v2_$ean');
+    if (cached != null && cached.trim().isNotEmpty) return cached;
     final r = await http.get(
       Uri.parse(
           'https://world.openfoodfacts.org/api/v2/product/$ean.json?fields=product_name,brands,quantity'),
-      headers: {'User-Agent': 'ComparadorMercado/1.0'},
+      headers: {'User-Agent': 'Pechincheiro/1.0'},
     ).timeout(const Duration(seconds: 8));
     if (r.statusCode != 200) return null;
     final j = jsonDecode(utf8.decode(r.bodyBytes));
@@ -633,7 +636,15 @@ Future<String?> lookupEanName(String ean) async {
     final name = (p['product_name'] ?? '').toString().trim();
     if (name.isEmpty) return null;
     final brand = (p['brands'] ?? '').toString().split(',').first.trim();
-    return brand.isEmpty ? name : '$name $brand';
+    final quantity = (p['quantity'] ?? '').toString().trim();
+    final parts = <String>[name];
+    if (brand.isNotEmpty && !_norm(name).contains(_norm(brand))) parts.add(brand);
+    if (quantity.isNotEmpty && !_norm(name).contains(_norm(quantity))) {
+      parts.add(quantity);
+    }
+    final result = parts.join(' ');
+    await prefs.setString('ean_name_v2_$ean', result);
+    return result;
   } catch (_) {
     return null;
   }
@@ -665,6 +676,49 @@ const Set<String> _stopWords = {
 };
 
 bool _isCode(String q) => RegExp(r'^\d{6,}$').hasMatch(q.trim());
+
+/// Valida o dígito verificador de GTIN-8, UPC-A, EAN-13 e GTIN-14.
+bool _validGtin(String code) {
+  if (![8, 12, 13, 14].contains(code.length) ||
+      !RegExp(r'^\d+$').hasMatch(code)) {
+    return false;
+  }
+  var sum = 0;
+  var weight = 3;
+  for (var i = code.length - 2; i >= 0; i--) {
+    sum += int.parse(code[i]) * weight;
+    weight = weight == 3 ? 1 : 3;
+  }
+  final check = (10 - (sum % 10)) % 10;
+  return check == int.parse(code[code.length - 1]);
+}
+
+/// Converte UPC-E em UPC-A para que a pesquisa use o código mais aceito.
+String? _expandUpcE(String code) {
+  if (code.length != 8 || !RegExp(r'^\d+$').hasMatch(code)) return null;
+  final ns = code[0];
+  final d = code.substring(1, 7);
+  final check = code[7];
+  final last = d[5];
+  late String body;
+  if ('012'.contains(last)) {
+    body = '$ns${d.substring(0, 2)}${last}0000${d.substring(2, 5)}';
+  } else if (last == '3') {
+    body = '$ns${d.substring(0, 3)}00000${d.substring(3, 5)}';
+  } else if (last == '4') {
+    body = '$ns${d.substring(0, 4)}00000${d[4]}';
+  } else {
+    body = '$ns${d.substring(0, 5)}0000$last';
+  }
+  final upcA = '$body$check';
+  return _validGtin(upcA) ? upcA : null;
+}
+
+String? normalizeBarcode(String raw, BarcodeFormat format) {
+  final digits = raw.replaceAll(RegExp(r'\D'), '');
+  if (format == BarcodeFormat.upcE) return _expandUpcE(digits);
+  return _validGtin(digits) ? digits : null;
+}
 
 List<String> queryTokens(String q) {
   final seen = <String>{};
@@ -778,6 +832,19 @@ double relevance(_Query pq, String name) {
   return hit / total;
 }
 
+/// Confirma marca/nome e, quando existe, o mesmo peso ou volume.
+/// Usado para não comparar embalagens diferentes como se fossem idênticas.
+bool isIdenticalProduct(String reference, String candidate) {
+  if (reference.trim().isEmpty || _isCode(reference)) return false;
+  final pq = parseQuery(reference);
+  if (pq.isEmpty || relevance(pq, candidate) < 0.86) return false;
+  if (pq.sizes.isEmpty) return true;
+  final have = _sizesIn(candidate);
+  return pq.sizes.every((wanted) => have.any((found) =>
+      found.label == wanted.label &&
+      (found.base - wanted.base).abs() / wanted.base <= 0.08));
+}
+
 double bestRelevance(String q, List<Item> items) {
   final pq = parseQuery(q);
   if (pq.isEmpty || _isCode(q)) return 1;
@@ -834,6 +901,85 @@ class StoreLogo extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Marca do Pechincheiro: sacola de compras com código de barras.
+/// É desenhada pelo próprio app, sem depender de imagem externa.
+class PechincheiroLogo extends StatelessWidget {
+  final double size;
+  const PechincheiroLogo({super.key, this.size = 40});
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+        size: Size.square(size),
+        painter: _PechincheiroLogoPainter(),
+      );
+}
+
+class _PechincheiroLogoPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final background = Paint()
+      ..shader = const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [Color(0xFF22A867), Color(0xFF0D5D3C)],
+      ).createShader(rect);
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, Radius.circular(size.width * .26)),
+        background);
+
+    final white = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = size.width * .075
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final bag = Path()
+      ..moveTo(size.width * .25, size.height * .39)
+      ..lineTo(size.width * .31, size.height * .78)
+      ..lineTo(size.width * .72, size.height * .78)
+      ..lineTo(size.width * .78, size.height * .39)
+      ..close();
+    canvas.drawPath(bag, white);
+    canvas.drawArc(
+      Rect.fromLTWH(size.width * .36, size.height * .18, size.width * .30,
+          size.height * .38),
+      3.30,
+      2.68,
+      false,
+      white,
+    );
+
+    final bars = Paint()
+      ..color = Colors.white
+      ..strokeCap = StrokeCap.round;
+    for (final x in [.40, .48, .57, .65]) {
+      bars.strokeWidth = size.width * (x == .48 ? .045 : .028);
+      canvas.drawLine(Offset(size.width * x, size.height * .50),
+          Offset(size.width * x, size.height * .67), bars);
+    }
+
+    canvas.drawCircle(
+        Offset(size.width * .79, size.height * .23),
+        size.width * .105,
+        Paint()..color = const Color(0xFFFFD54F));
+    final coin = TextPainter(
+      text: TextSpan(
+          text: r'$',
+          style: TextStyle(
+              color: const Color(0xFF0D5D3C),
+              fontSize: size.width * .14,
+              fontWeight: FontWeight.w900)),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    coin.paint(canvas,
+        Offset(size.width * .79 - coin.width / 2, size.height * .23 - coin.height / 2));
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 double? parseMoney(String t) {
@@ -1025,7 +1171,6 @@ class ListPage extends StatelessWidget {
 
   Widget _entryTile(BuildContext context, ListEntry e) {
     final cs = Theme.of(context).colorScheme;
-    final sv = e.saving;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Column(
@@ -1063,17 +1208,6 @@ class ListPage extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text('${e.qty} × ${brl(e.price)} = ${brl(e.total)}'),
-                if (sv == null)
-                  Text('Sem preço da prateleira',
-                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant))
-                else
-                  Text(
-                    'Prateleira ${brl(e.shelf!)} → economia ${signedBrl(sv)}',
-                    style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: savingColor(sv)),
-                  ),
                 Row(
                   children: [
                     IconButton(
@@ -1107,7 +1241,6 @@ class ListPage extends StatelessWidget {
   List<Widget> _storeBlock(BuildContext context, Store s) {
     final items = kList.of(s.id);
     if (items.isEmpty) return const [];
-    final sv = kList.saving(s.id);
     return [
       Card(
         margin: const EdgeInsets.only(top: 12),
@@ -1130,9 +1263,6 @@ class ListPage extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text('Total neste mercado: ${brl(kList.total(s.id))}'),
-              Text('Economia neste mercado: ${signedBrl(sv)}',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700, color: savingColor(sv))),
               const Divider(height: 20),
               for (final e in items) _entryTile(context, e),
               Align(
@@ -1196,8 +1326,7 @@ class ListPage extends StatelessWidget {
               ),
             );
           }
-          final noShelf = kList.entries.where((e) => e.shelf == null).length;
-          final totalSaving = kList.saving();
+          final markets = kStores.where((s) => kList.of(s.id).isNotEmpty).length;
           return ListView(
             padding: const EdgeInsets.all(12),
             children: [
@@ -1228,24 +1357,15 @@ class ListPage extends StatelessWidget {
                           Expanded(
                             child: _metric(
                                 context,
-                                'Economia',
-                                signedBrl(totalSaving),
-                                Icons.savings_outlined,
-                                valueColor: savingColor(totalSaving)),
+                                 'Mercados',
+                                 '$markets',
+                                 Icons.storefront_outlined),
                           ),
                         ],
                       ),
                       const SizedBox(height: 10),
                       Text('${kList.entries.length} produtos adicionados',
                           style: const TextStyle(fontWeight: FontWeight.w600)),
-                      if (noShelf > 0)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: Text(
-                            '$noShelf item(ns) sem preço da prateleira: não entram na economia.',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
                     ],
                   ),
                 ),
@@ -1386,7 +1506,7 @@ class App extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Comparador',
+      title: 'Pechincheiro',
       debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.system,
       theme: _theme(Brightness.light),
@@ -1405,7 +1525,6 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final _q = TextEditingController();
-  final _shelf = TextEditingController();
   final Map<String, WebScraper> _scrapers = {
     for (final s in kStores) s.id: WebScraper(s)
   };
@@ -1434,7 +1553,6 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _q.dispose();
-    _shelf.dispose();
     WakelockPlus.disable();
     super.dispose();
   }
@@ -1461,12 +1579,6 @@ class _HomePageState extends State<HomePage> {
     final p = await SharedPreferences.getInstance();
     await p.remove('recent_searches');
     if (mounted) setState(() => _recentSearches = []);
-  }
-
-  double? _shelfValue() {
-    final t = _shelf.text.trim().replaceAll(',', '.');
-    if (t.isEmpty) return null;
-    return double.tryParse(t);
   }
 
   Future<int> _search([String? override]) async {
@@ -1496,8 +1608,9 @@ class _HomePageState extends State<HomePage> {
   /// Recalcula a nota de cada item. O corte é global: se algum mercado tem
   /// um item que bate 100%, itens que só batem em parte somem de todos.
   void _recompute() {
-    final pq = parseQuery(_query);
-    final noFilter = pq.isEmpty || _isCode(_query);
+    final reference = _scanName ?? _query;
+    final pq = parseQuery(reference);
+    final noFilter = pq.isEmpty || (_isCode(_query) && _scanName == null);
     _scores.clear();
     var best = 0.0;
     for (final r in _results.values) {
@@ -1514,11 +1627,16 @@ class _HomePageState extends State<HomePage> {
     final r = _results[s.id];
     if (r == null) return const [];
     if (_showAll.contains(s.id)) return r.items;
-    final thr = _globalBest < 0.8 ? _globalBest : 0.8;
+    final strictScan = _scanName != null;
+    final baseThreshold = strictScan ? 0.86 : 0.8;
+    final thr = _globalBest < baseThreshold ? _globalBest : baseThreshold;
     final scored = <MapEntry<int, double>>[];
     for (var i = 0; i < r.items.length; i++) {
       final sc = _scores[r.items[i]] ?? 0.0;
-      if (sc >= 0.5 && sc >= thr - 1e-9) scored.add(MapEntry(i, sc));
+      final same = !strictScan || isIdenticalProduct(_scanName!, r.items[i].name);
+      if (same && sc >= 0.5 && sc >= thr - 1e-9) {
+        scored.add(MapEntry(i, sc));
+      }
     }
     scored.sort((a, b) {
       final c = b.value.compareTo(a.value);
@@ -1526,6 +1644,19 @@ class _HomePageState extends State<HomePage> {
     });
     return [for (final e in scored) r.items[e.key]];
   }
+
+  int _identicalCount(String reference) {
+    var count = 0;
+    for (final r in _results.values) {
+      count += r.items
+          .where((it) => !it.unavailable && isIdenticalProduct(reference, it.name))
+          .length;
+    }
+    return count;
+  }
+
+  bool _isIdentical(Item it) =>
+      _scanName != null && isIdenticalProduct(_scanName!, it.name);
 
   Future<_Fetched?> _fetch(Store s, String q, int token, StringBuffer dbg) async {
     var items = <Item>[];
@@ -1650,21 +1781,34 @@ class _HomePageState extends State<HomePage> {
     });
     _q.text = code;
     final nameFuture = lookupEanName(code);
-    final total = await _search(code);
-    final name = await nameFuture;
+    // Começa a pesquisa pelo código imediatamente. Se a identificação pelo
+    // catálogo chegar em até 3 s, troca sem esperar e pesquisa pelo nome exato.
+    final codeSearch = _search(code);
+    final name = await nameFuture.timeout(
+      const Duration(seconds: 3),
+      onTimeout: () => null,
+    );
     if (!mounted) return;
-    setState(() => _scanName = name);
-    if (total == 0) {
-      if (name != null) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('Código sem resultado. Buscando por nome: $name')));
-        _q.text = name;
-        await _search(name);
-      } else {
+    if (name != null) {
+      setState(() {
+        _scanName = name;
+        _recompute();
+      });
+      _q.text = name;
+      final namedTotal = await _search(name);
+      if (!mounted) return;
+      if (namedTotal == 0 || _identicalCount(name) == 0) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                'Nenhum mercado achou esse código. Tente digitar o nome do produto.')));
+            content: Text('Produto não encontrado nos quatro supermercados.')));
       }
+      return;
+    }
+    final total = await codeSearch;
+    if (!mounted) return;
+    if (total == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text(
+              'Produto não identificado. Faça uma nova leitura ou pesquise pelo nome.')));
     }
   }
 
@@ -1726,16 +1870,10 @@ class _HomePageState extends State<HomePage> {
     final existing = kList.find('${it.store.id}|${it.url}');
     var qty = existing?.qty ?? 1;
     var auto = _autoScan;
-    final prefill = (existing != null && existing.shelf != null)
-        ? moneyText(existing.shelf!)
-        : _shelf.text.trim();
-    final shelfC = TextEditingController(text: prefill);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setD) {
-          final shelf = parseMoney(shelfC.text);
-          final saving = shelf == null ? null : (shelf - it.price) * qty;
           return AlertDialog(
             title: Text(existing == null
                 ? 'Adicionar à lista — ${it.store.name}'
@@ -1767,33 +1905,9 @@ class _HomePageState extends State<HomePage> {
                           icon: const Icon(Icons.add_circle_outline)),
                     ],
                   ),
-                  TextField(
-                    controller: shelfC,
-                    keyboardType:
-                        const TextInputType.numberWithOptions(decimal: true),
-                    onChanged: (_) => setD(() {}),
-                    decoration: const InputDecoration(
-                      labelText: 'Preço na prateleira (opcional)',
-                      prefixText: 'R\$ ',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
                   const SizedBox(height: 10),
-                  Text('Total: ${brl(it.price * qty)}'),
-                  if (saving == null)
-                    const Text(
-                        'Informe o preço da prateleira para calcular a economia.',
-                        style: TextStyle(fontSize: 12))
-                  else
-                    Text(
-                      saving >= 0
-                          ? 'Economia: ${brl(saving)}'
-                          : 'Mais caro que a prateleira: ${brl(-saving)}',
-                      style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: savingColor(saving)),
-                    ),
+                  Text('Total: ${brl(it.price * qty)}',
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
                   CheckboxListTile(
                     dense: true,
                     contentPadding: EdgeInsets.zero,
@@ -1825,7 +1939,7 @@ class _HomePageState extends State<HomePage> {
       url: it.url,
       img: it.img,
       price: it.price,
-      shelf: parseMoney(shelfC.text),
+      shelf: existing?.shelf,
       qty: qty,
       checked: existing?.checked ?? false,
     ));
@@ -1844,29 +1958,19 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 16,
         title: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                color: cs.primary,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Icon(Icons.savings_outlined,
-                  color: Colors.white, size: 22),
-            ),
+            const PechincheiroLogo(size: 36),
             const SizedBox(width: 10),
             const Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Comparador'),
-                Text('Preço certo, compra melhor',
+                Text('Pechincheiro'),
+                Text('Achou, comparou, economizou',
                     style: TextStyle(fontSize: 10, fontWeight: FontWeight.w500)),
               ],
             ),
@@ -1926,7 +2030,6 @@ class _HomePageState extends State<HomePage> {
                   : Column(
                       children: [
                         _searchBar(compact: true),
-                        _shelfField(),
                         Expanded(child: _content()),
                       ],
                     ),
@@ -1934,6 +2037,13 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
+      floatingActionButton: _results.isEmpty
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _scan,
+              icon: const Icon(Icons.qr_code_scanner),
+              label: const Text('Nova leitura'),
+            ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _navIndex,
         onDestinationSelected: (index) {
@@ -1998,6 +2108,27 @@ class _HomePageState extends State<HomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              const Row(
+                children: [
+                  PechincheiroLogo(size: 52),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Pechincheiro',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 22,
+                                fontWeight: FontWeight.w900)),
+                        Text('Seu comparador no supermercado',
+                            style: TextStyle(color: Colors.white70, fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
               const Text('Compare antes de comprar',
                   style: TextStyle(
                       color: Colors.white,
@@ -2020,7 +2151,7 @@ class _HomePageState extends State<HomePage> {
                   ),
                   onPressed: _scan,
                   icon: const Icon(Icons.qr_code_scanner, size: 25),
-                  label: const Text('Escanear código de barras'),
+                  label: const Text('Escanear produto'),
                 ),
               ),
             ],
@@ -2193,22 +2324,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _shelfField() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-      child: TextField(
-        controller: _shelf,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        onChanged: (_) => setState(() {}),
-        decoration: const InputDecoration(
-          labelText: 'Preço na prateleira de onde você está (opcional)',
-          prefixText: 'R\$ ',
-          prefixIcon: Icon(Icons.sell_outlined),
-        ),
-      ),
-    );
-  }
-
   Widget _productHeader() {
     final cs = Theme.of(context).colorScheme;
     final scanning = _scanCode != null;
@@ -2258,6 +2373,11 @@ class _HomePageState extends State<HomePage> {
                     ),
                 ],
               ),
+            ),
+            IconButton.filledTonal(
+              tooltip: 'Ler outro produto',
+              onPressed: _scan,
+              icon: const Icon(Icons.qr_code_scanner),
             ),
           ],
         ),
@@ -2430,7 +2550,7 @@ class _HomePageState extends State<HomePage> {
         text = 'buscando...';
         break;
       case Phase.empty:
-        text = 'não encontrou resultados';
+        text = 'produto não encontrado';
         break;
       case Phase.blocked:
         text = r.message;
@@ -2440,8 +2560,8 @@ class _HomePageState extends State<HomePage> {
         break;
       case Phase.ok:
         text = r.items.isEmpty
-            ? 'não encontrou resultados'
-            : 'nenhum resultado parecido com a busca';
+            ? 'produto não encontrado'
+            : 'produto idêntico não encontrado';
         break;
       default:
         text = '';
@@ -2521,6 +2641,16 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ],
               ),
+              if (_scanName != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: _badge(
+                    _isIdentical(it)
+                        ? 'Produto idêntico confirmado'
+                        : 'Produto semelhante — confira a embalagem',
+                    _isIdentical(it) ? Colors.green.shade700 : Colors.orange.shade800,
+                  ),
+                ),
               if (highlight)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
@@ -2572,7 +2702,6 @@ class _HomePageState extends State<HomePage> {
                                   fontSize: 12,
                                   fontWeight: FontWeight.w700,
                                   color: Colors.red.shade700)),
-                        _deltaText(it),
                       ],
                     ),
                   ),
@@ -2739,17 +2868,6 @@ class _HomePageState extends State<HomePage> {
             'Menor por $label: ${brl(b.unit!.value)}/$label no ${b.store.name}');
       }
     }
-    final shelf = _shelfValue();
-    if (shelf != null) {
-      final d = best.price - shelf;
-      if (d.abs() < 0.005) {
-        lines.add('Igual ao preço da prateleira.');
-      } else if (d < 0) {
-        lines.add('${brl(-d)} mais barato que a prateleira (confira o tamanho).');
-      } else {
-        lines.add('A prateleira está ${brl(d)} mais barata que o melhor online.');
-      }
-    }
     if (pending) lines.add('Ainda buscando em alguns mercados...');
 
     return Card(
@@ -2796,7 +2914,7 @@ class _HomePageState extends State<HomePage> {
       if (vis.isEmpty && r.items.isNotEmpty) {
         out.add(Padding(
           padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Text('Nenhum resultado parecido com "$_query".'),
+          child: Text('Produto idêntico não encontrado no ${s.name}.'),
         ));
         out.add(TextButton(
           onPressed: () => setState(() => _showAll.add(s.id)),
@@ -2848,7 +2966,7 @@ class _HomePageState extends State<HomePage> {
             '${_visible(s).length} de ${r.items.length} parecidos · ${(r.ms / 1000).toStringAsFixed(1)}s${r.note}';
         break;
       case Phase.empty:
-        status = 'nenhum resultado';
+        status = 'produto não encontrado';
         break;
       case Phase.blocked:
         status = r.message;
@@ -2921,26 +3039,6 @@ class _HomePageState extends State<HomePage> {
     ];
   }
 
-  Widget _deltaText(Item it) {
-    final shelf = _shelfValue();
-    if (shelf == null) return const SizedBox.shrink();
-    final d = it.price - shelf;
-    String t;
-    Color c;
-    if (d.abs() < 0.005) {
-      t = 'igual à prateleira';
-      c = Theme.of(context).colorScheme.onSurfaceVariant;
-    } else if (d < 0) {
-      t = '${brl(-d)} mais barato';
-      c = Colors.green.shade700;
-    } else {
-      t = '${brl(d)} mais caro';
-      c = Colors.red.shade700;
-    }
-    return Text(t,
-        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c));
-  }
-
   Widget _tile(Item it, {required bool showStore}) {
     final cs = Theme.of(context).colorScheme;
     return Card(
@@ -2990,6 +3088,21 @@ class _HomePageState extends State<HomePage> {
                           ],
                         ),
                       ),
+                    if (_scanName != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(
+                          _isIdentical(it)
+                              ? '✓ Produto idêntico'
+                              : 'Produto semelhante — confira a embalagem',
+                          style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                              color: _isIdentical(it)
+                                  ? Colors.green.shade700
+                                  : Colors.orange.shade800),
+                        ),
+                      ),
                     Text(it.name,
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
@@ -3006,7 +3119,6 @@ class _HomePageState extends State<HomePage> {
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
                               color: Colors.red.shade700)),
-                    _deltaText(it),
                   ],
                 ),
               ),
@@ -3164,6 +3276,7 @@ class _ScanPageState extends State<ScanPage> {
       BarcodeFormat.ean8,
       BarcodeFormat.upcA,
       BarcodeFormat.upcE,
+      BarcodeFormat.itf,
     ],
     detectionSpeed: DetectionSpeed.noDuplicates,
   );
@@ -3178,6 +3291,7 @@ class _ScanPageState extends State<ScanPage> {
 
   @override
   Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -3204,6 +3318,11 @@ class _ScanPageState extends State<ScanPage> {
         children: [
           MobileScanner(
             controller: _c,
+            scanWindow: Rect.fromCenter(
+              center: Offset(screen.width / 2, screen.height * .38),
+              width: screen.width - 48,
+              height: 190,
+            ),
             errorBuilder: (context, error, child) {
               final msg = error.errorDetails?.message ?? '';
               return ColoredBox(
@@ -3240,16 +3359,19 @@ class _ScanPageState extends State<ScanPage> {
             onDetect: (capture) {
               if (_done) return;
               for (final b in capture.barcodes) {
-                final v = b.rawValue;
-                if (v != null && v.isNotEmpty) {
-                  _done = true;
-                  HapticFeedback.mediumImpact();
-                  setState(() {});
-                  Future<void>.delayed(const Duration(milliseconds: 220), () {
-                    if (mounted) Navigator.of(context).pop(v);
-                  });
-                  break;
-                }
+                final raw = b.rawValue;
+                if (raw == null || raw.isEmpty) continue;
+                final v = normalizeBarcode(raw, b.format);
+                if (v == null) continue;
+                _done = true;
+                HapticFeedback.vibrate();
+                Future<void>.delayed(const Duration(milliseconds: 90),
+                    HapticFeedback.mediumImpact);
+                setState(() {});
+                Future<void>.delayed(const Duration(milliseconds: 220), () {
+                  if (mounted) Navigator.of(context).pop(v);
+                });
+                break;
               }
             },
           ),
@@ -3337,7 +3459,7 @@ class _ScanPageState extends State<ScanPage> {
                     ),
                     if (!_done) ...[
                       const SizedBox(height: 4),
-                      const Text('Evite reflexos e mantenha o celular firme.',
+                      const Text('Leitura rápida com validação automática do código.',
                           textAlign: TextAlign.center,
                           style: TextStyle(color: Colors.white70, fontSize: 12)),
                     ],
