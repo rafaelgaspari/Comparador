@@ -21,8 +21,6 @@ const String kUserAgent =
     'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
 
-const String kDefaultCep = '13807-646';
-
 String _enc(String q) => Uri.encodeQueryComponent(q);
 
 class Store {
@@ -617,127 +615,25 @@ class WebScraper {
 }
 
 // ---------------------------------------------------------------------------
-// Código de barras -> identificação do produto
+// Código de barras -> nome do produto (Open Food Facts), usado só como reserva
 // ---------------------------------------------------------------------------
 
-String _onlyDigits(String value) => value.replaceAll(RegExp(r'\D'), '');
-
-/// Valida o dígito verificador de GTIN-8, UPC-A, EAN-13 e GTIN-14.
-bool _validGtin(String value) {
-  final code = _onlyDigits(value);
-  if (![8, 12, 13, 14].contains(code.length)) return false;
-  var sum = 0;
-  var weight = 3;
-  for (var i = code.length - 2; i >= 0; i--) {
-    sum += int.parse(code[i]) * weight;
-    weight = weight == 3 ? 1 : 3;
-  }
-  final check = (10 - (sum % 10)) % 10;
-  return check == int.parse(code[code.length - 1]);
-}
-
-/// Converte UPC-E (8 dígitos) para UPC-A (12 dígitos), que é mais aceito
-/// pelas bases de produtos e pelas buscas dos supermercados.
-String? _expandUpcE(String value) {
-  final code = _onlyDigits(value);
-  if (code.length != 8) return null;
-  final ns = code[0];
-  final d = code.substring(1, 7);
-  final check = code[7];
-  late String body;
-  switch (d[5]) {
-    case '0':
-    case '1':
-    case '2':
-      body = '$ns${d.substring(0, 2)}${d[5]}0000${d.substring(2, 5)}';
-      break;
-    case '3':
-      body = '$ns${d.substring(0, 3)}00000${d.substring(3, 5)}';
-      break;
-    case '4':
-      body = '$ns${d.substring(0, 4)}00000${d[4]}';
-      break;
-    default:
-      body = '$ns${d.substring(0, 5)}0000${d[5]}';
-  }
-  final expanded = '$body$check';
-  return _validGtin(expanded) ? expanded : null;
-}
-
-List<String> _barcodeVariants(String value) {
-  final code = _onlyDigits(value);
-  final out = <String>[];
-  void add(String v) {
-    if (v.isNotEmpty && !out.contains(v)) out.add(v);
-  }
-
-  add(code);
-  if (code.length == 12) add('0$code');
-  if (code.length == 13 && code.startsWith('0')) add(code.substring(1));
-  if (code.length == 14 && code.startsWith('0')) add(code.substring(1));
-  return out;
-}
-
-String? _productNameFromJson(dynamic j) {
-  if (j is! Map || j['status'] != 1) return null;
-  final p = j['product'];
-  if (p is! Map) return null;
-  final pt = (p['product_name_pt'] ?? '').toString().trim();
-  final common = (p['product_name'] ?? '').toString().trim();
-  var name = pt.isNotEmpty ? pt : common;
-  if (name.isEmpty) return null;
-  final brand = (p['brands'] ?? '').toString().split(',').first.trim();
-  final quantity = (p['quantity'] ?? '').toString().trim();
-  final normalized = _norm(name);
-  if (brand.isNotEmpty && !normalized.contains(_norm(brand))) {
-    name = '$brand $name';
-  }
-  if (quantity.isNotEmpty && !_norm(name).contains(_norm(quantity))) {
-    name = '$name $quantity';
-  }
-  return name.replaceAll(RegExp(r'\s+'), ' ').trim();
-}
-
-Future<String?> _lookupOneCode(String host, String code) async {
+Future<String?> lookupEanName(String ean) async {
   try {
     final r = await http.get(
-      Uri.parse('https://$host/api/v2/product/$code.json?fields='
-          'product_name_pt,product_name,brands,quantity'),
-      headers: {'User-Agent': 'ComparadorMercado/1.1'},
-    ).timeout(const Duration(seconds: 5));
+      Uri.parse(
+          'https://world.openfoodfacts.org/api/v2/product/$ean.json?fields=product_name,brands,quantity'),
+      headers: {'User-Agent': 'ComparadorMercado/1.0'},
+    ).timeout(const Duration(seconds: 8));
     if (r.statusCode != 200) return null;
-    return _productNameFromJson(jsonDecode(utf8.decode(r.bodyBytes)));
-  } catch (_) {
-    return null;
-  }
-}
-
-Future<String?> _lookupOnProductBase(String host, List<String> codes) async {
-  final results = await Future.wait([
-    for (final code in codes) _lookupOneCode(host, code),
-  ]);
-  for (final name in results) {
-    if (name != null) return name;
-  }
-  return null;
-}
-
-/// Procura primeiro na base de alimentos e, se necessário, também nas bases
-/// de higiene/beleza, produtos gerais e produtos para animais.
-Future<String?> lookupEanName(String ean) async {
-  final codes = _barcodeVariants(ean);
-  try {
-    final food = await _lookupOnProductBase('world.openfoodfacts.org', codes);
-    if (food != null) return food;
-    final others = await Future.wait([
-      _lookupOnProductBase('world.openbeautyfacts.org', codes),
-      _lookupOnProductBase('world.openproductsfacts.org', codes),
-      _lookupOnProductBase('world.openpetfoodfacts.org', codes),
-    ]);
-    for (final name in others) {
-      if (name != null) return name;
-    }
-    return null;
+    final j = jsonDecode(utf8.decode(r.bodyBytes));
+    if (j is! Map || j['status'] != 1) return null;
+    final p = j['product'];
+    if (p is! Map) return null;
+    final name = (p['product_name'] ?? '').toString().trim();
+    if (name.isEmpty) return null;
+    final brand = (p['brands'] ?? '').toString().split(',').first.trim();
+    return brand.isEmpty ? name : '$name $brand';
   } catch (_) {
     return null;
   }
@@ -1257,17 +1153,45 @@ class ListPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Lista de compras')),
+      appBar: AppBar(
+        title: const Text('Minha lista'),
+        actions: const [
+          Padding(
+            padding: EdgeInsets.only(right: 16),
+            child: Icon(Icons.shopping_bag_outlined),
+          ),
+        ],
+      ),
       body: ListenableBuilder(
         listenable: kList,
         builder: (context, _) {
           if (kList.entries.isEmpty) {
-            return const Center(
+            final cs = Theme.of(context).colorScheme;
+            return Center(
               child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Text(
-                  'Sua lista está vazia. Busque um produto e toque no mercado mais barato para adicioná-lo à lista daquele mercado.',
-                  textAlign: TextAlign.center,
+                padding: const EdgeInsets.all(32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 92,
+                      height: 92,
+                      decoration: BoxDecoration(
+                          color: cs.primaryContainer, shape: BoxShape.circle),
+                      child: Icon(Icons.shopping_bag_outlined,
+                          size: 46, color: cs.primary),
+                    ),
+                    const SizedBox(height: 18),
+                    const Text('Sua lista está vazia',
+                        style: TextStyle(
+                            fontSize: 21, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 7),
+                    Text(
+                      'Busque um produto e adicione a melhor oferta à sua lista.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: cs.onSurfaceVariant),
+                    ),
+                  ],
                 ),
               ),
             );
@@ -1278,21 +1202,42 @@ class ListPage extends StatelessWidget {
             padding: const EdgeInsets.all(12),
             children: [
               Card(
+                color: Theme.of(context)
+                    .colorScheme
+                    .primaryContainer
+                    .withValues(alpha: .72),
                 child: Padding(
-                  padding: const EdgeInsets.all(14),
+                  padding: const EdgeInsets.all(18),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Economia total da lista',
-                          style: TextStyle(fontSize: 13)),
-                      Text(signedBrl(totalSaving),
+                      const Text('Resumo do carrinho',
                           style: TextStyle(
-                              fontSize: 32,
-                              fontWeight: FontWeight.w800,
-                              color: savingColor(totalSaving))),
-                      const SizedBox(height: 4),
-                      Text(
-                          'Total a pagar: ${brl(kList.total())} · ${kList.entries.length} itens'),
+                              fontSize: 16, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _metric(
+                                context,
+                                'Total estimado',
+                                brl(kList.total()),
+                                Icons.payments_outlined),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _metric(
+                                context,
+                                'Economia',
+                                signedBrl(totalSaving),
+                                Icons.savings_outlined,
+                                valueColor: savingColor(totalSaving)),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Text('${kList.entries.length} produtos adicionados',
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
                       if (noShelf > 0)
                         Padding(
                           padding: const EdgeInsets.only(top: 6),
@@ -1312,6 +1257,37 @@ class ListPage extends StatelessWidget {
       ),
     );
   }
+
+  Widget _metric(BuildContext context, String label, String value, IconData icon,
+      {Color? valueColor}) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest.withValues(alpha: .82),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 20, color: cs.primary),
+          const SizedBox(height: 7),
+          Text(label,
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+          const SizedBox(height: 2),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(value,
+                style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w900,
+                    color: valueColor)),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 Future<void> main() async {
@@ -1323,21 +1299,98 @@ Future<void> main() async {
 class App extends StatelessWidget {
   const App({super.key});
 
+  ThemeData _theme(Brightness brightness) {
+    const seed = Color(0xFF18794E);
+    final scheme = ColorScheme.fromSeed(
+      seedColor: seed,
+      brightness: brightness,
+      surface: brightness == Brightness.light
+          ? const Color(0xFFF7F9F7)
+          : const Color(0xFF111512),
+    );
+    return ThemeData(
+      useMaterial3: true,
+      brightness: brightness,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: scheme.surface,
+      fontFamily: 'Roboto',
+      appBarTheme: AppBarTheme(
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        backgroundColor: scheme.surface,
+        foregroundColor: scheme.onSurface,
+        titleTextStyle: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 21,
+          fontWeight: FontWeight.w800,
+          letterSpacing: -0.4,
+        ),
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: scheme.surfaceContainerLowest,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .65)),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: scheme.surfaceContainerLowest,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: scheme.primary, width: 2),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+          textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        height: 70,
+        elevation: 0,
+        backgroundColor: scheme.surfaceContainerLowest,
+        indicatorColor: scheme.primaryContainer,
+        labelTextStyle: WidgetStateProperty.resolveWith((states) => TextStyle(
+              fontSize: 12,
+              fontWeight: states.contains(WidgetState.selected)
+                  ? FontWeight.w800
+                  : FontWeight.w600,
+            )),
+      ),
+      chipTheme: ChipThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Comparador',
       debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.system,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2E7D32)),
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-            seedColor: const Color(0xFF2E7D32), brightness: Brightness.dark),
-      ),
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
       home: const HomePage(),
     );
   }
@@ -1368,13 +1421,14 @@ class _HomePageState extends State<HomePage> {
   String? _scanName;
   bool _autoScan = false;
   int _token = 0;
-  String _cep = kDefaultCep;
+  int _navIndex = 0;
+  List<String> _recentSearches = [];
 
   @override
   void initState() {
     super.initState();
     WakelockPlus.enable(); // tela acesa enquanto o app está aberto
-    _loadCep();
+    _loadRecentSearches();
   }
 
   @override
@@ -1385,10 +1439,28 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  Future<void> _loadCep() async {
+  Future<void> _loadRecentSearches() async {
     final p = await SharedPreferences.getInstance();
     if (!mounted) return;
-    setState(() => _cep = p.getString('cep') ?? kDefaultCep);
+    setState(() => _recentSearches = p.getStringList('recent_searches') ?? []);
+  }
+
+  Future<void> _rememberSearch(String query) async {
+    final clean = query.trim();
+    if (clean.isEmpty || _isCode(clean)) return;
+    final next = <String>[
+      clean,
+      ..._recentSearches.where((e) => e.toLowerCase() != clean.toLowerCase()),
+    ].take(8).toList();
+    if (mounted) setState(() => _recentSearches = next);
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('recent_searches', next);
+  }
+
+  Future<void> _clearHistory() async {
+    final p = await SharedPreferences.getInstance();
+    await p.remove('recent_searches');
+    if (mounted) setState(() => _recentSearches = []);
   }
 
   double? _shelfValue() {
@@ -1400,9 +1472,11 @@ class _HomePageState extends State<HomePage> {
   Future<int> _search([String? override]) async {
     final q = (override ?? _q.text).trim();
     if (q.isEmpty) return -1;
+    _rememberSearch(q);
     FocusScope.of(context).unfocus();
     final token = ++_token;
     setState(() {
+      _navIndex = 1;
       _query = q;
       _expanded.clear();
       _showAll.clear();
@@ -1448,12 +1522,7 @@ class _HomePageState extends State<HomePage> {
     }
     scored.sort((a, b) {
       final c = b.value.compareTo(a.value);
-      if (c != 0) return c;
-      final ai = r.items[a.key];
-      final bi = r.items[b.key];
-      if (ai.unavailable != bi.unavailable) return ai.unavailable ? 1 : -1;
-      final p = ai.price.compareTo(bi.price);
-      return p != 0 ? p : a.key.compareTo(b.key);
+      return c != 0 ? c : a.key.compareTo(b.key);
     });
     return [for (final e in scored) r.items[e.key]];
   }
@@ -1580,41 +1649,22 @@ class _HomePageState extends State<HomePage> {
       _view = 0;
     });
     _q.text = code;
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-      duration: Duration(seconds: 2),
-      content: Text('Código confirmado. Identificando o produto...'),
-    ));
-    final name = await lookupEanName(code);
+    final nameFuture = lookupEanName(code);
+    final total = await _search(code);
+    final name = await nameFuture;
     if (!mounted) return;
     setState(() => _scanName = name);
-    if (name != null) {
-      // O nome, a marca e o tamanho permitem filtrar resultados sem relação.
-      // Pesquisar apenas os dígitos fazia alguns sites devolverem qualquer item.
-      _q.text = name;
-      await _search(name);
-      if (!mounted) return;
-      final relevant = kStores.fold<int>(0, (n, s) => n + _visible(s).length);
-      if (relevant == 0) {
+    if (total == 0) {
+      if (name != null) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Produto identificado como "$name", mas nenhum resultado '
-              'parecido foi encontrado nos mercados.'),
-          action: SnackBarAction(
-            label: 'Buscar código',
-            onPressed: () {
-              _q.text = code;
-              _search(code);
-            },
-          ),
-        ));
+            content: Text('Código sem resultado. Buscando por nome: $name')));
+        _q.text = name;
+        await _search(name);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Nenhum mercado achou esse código. Tente digitar o nome do produto.')));
       }
-    } else {
-      // Ainda tenta o código, mas não inventa um nome com o primeiro resultado.
-      await _search(code);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('O código é válido, mas o nome não foi encontrado nas bases '
-            'de produtos. Confira o resultado ou digite o nome.'),
-      ));
     }
   }
 
@@ -1626,8 +1676,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _openSettings() async {
     await Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => SettingsPage(cep: _cep)));
-    _loadCep();
+        .push(MaterialPageRoute(builder: (_) => const SettingsPage()));
   }
 
   void _openDiag() {
@@ -1648,6 +1697,28 @@ class _HomePageState extends State<HomePage> {
   void _openList() {
     Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => const ListPage()));
+  }
+
+  void _openHistory() {
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => HistoryPage(
+        searches: _recentSearches,
+        onClear: _clearHistory,
+        onSearch: (term) {
+          Navigator.of(context).pop();
+          _q.text = term;
+          _search(term);
+        },
+      ),
+    ));
+  }
+
+  String? _guessName() {
+    for (final s in kStores) {
+      final v = _visible(s).where((i) => !i.unavailable);
+      if (v.isNotEmpty) return v.first.name;
+    }
+    return null;
   }
 
   /// Janela de quantidade: confirma e adiciona o produto na lista do mercado.
@@ -1773,9 +1844,34 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Comparador'),
+        titleSpacing: 16,
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: cs.primary,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(Icons.savings_outlined,
+                  color: Colors.white, size: 22),
+            ),
+            const SizedBox(width: 10),
+            const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Comparador'),
+                Text('Preço certo, compra melhor',
+                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w500)),
+              ],
+            ),
+          ],
+        ),
         actions: [
           ListenableBuilder(
             listenable: kList,
@@ -1789,14 +1885,31 @@ class _HomePageState extends State<HomePage> {
               onPressed: _openList,
             ),
           ),
-          IconButton(
-              tooltip: 'Diagnóstico',
-              icon: const Icon(Icons.bug_report_outlined),
-              onPressed: _openDiag),
-          IconButton(
-              tooltip: 'Configurar mercados',
-              icon: const Icon(Icons.settings_outlined),
-              onPressed: _openSettings),
+          PopupMenuButton<String>(
+            tooltip: 'Mais opções',
+            onSelected: (value) {
+              if (value == 'stores') _openSettings();
+              if (value == 'diag') _openDiag();
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'stores',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.storefront_outlined),
+                  title: Text('Abrir mercados'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'diag',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.bug_report_outlined),
+                  title: Text('Diagnóstico'),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
       body: Stack(
@@ -1808,53 +1921,273 @@ class _HomePageState extends State<HomePage> {
           Positioned.fill(
             child: Container(
               color: Theme.of(context).scaffoldBackgroundColor,
-              child: Column(
-                children: [
-                  _searchBar(),
-                  _shelfField(),
-                  Expanded(child: _content()),
-                ],
-              ),
+              child: _navIndex == 0
+                  ? _homeContent()
+                  : Column(
+                      children: [
+                        _searchBar(compact: true),
+                        _shelfField(),
+                        Expanded(child: _content()),
+                      ],
+                    ),
             ),
           ),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _navIndex,
+        onDestinationSelected: (index) {
+          if (index == 2) {
+            _openList();
+          } else if (index == 3) {
+            _openHistory();
+          } else {
+            setState(() => _navIndex = index);
+          }
+        },
+        destinations: [
+          const NavigationDestination(
+              icon: Icon(Icons.home_outlined),
+              selectedIcon: Icon(Icons.home),
+              label: 'Início'),
+          const NavigationDestination(
+              icon: Icon(Icons.search_outlined),
+              selectedIcon: Icon(Icons.search),
+              label: 'Buscar'),
+          NavigationDestination(
+            icon: ListenableBuilder(
+              listenable: kList,
+              builder: (_, __) => Badge(
+                isLabelVisible: kList.entries.isNotEmpty,
+                label: Text('${kList.entries.length}'),
+                child: const Icon(Icons.shopping_bag_outlined),
+              ),
+            ),
+            selectedIcon: const Icon(Icons.shopping_bag),
+            label: 'Minha lista',
+          ),
+          const NavigationDestination(
+              icon: Icon(Icons.history), label: 'Histórico'),
         ],
       ),
     );
   }
 
-  Widget _searchBar() {
+  Widget _homeContent() {
+    final cs = Theme.of(context).colorScheme;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
+      children: [
+        Container(
+          padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [cs.primary, const Color(0xFF0D5D3C)],
+            ),
+            borderRadius: BorderRadius.circular(26),
+            boxShadow: [
+              BoxShadow(
+                color: cs.primary.withValues(alpha: .22),
+                blurRadius: 22,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Compare antes de comprar',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 23,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -.4)),
+              const SizedBox(height: 5),
+              Text('Encontre o menor preço em 4 supermercados.',
+                  style: TextStyle(color: Colors.white.withValues(alpha: .82))),
+              const SizedBox(height: 18),
+              _searchBar(inHero: true),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: cs.primary,
+                    minimumSize: const Size.fromHeight(54),
+                  ),
+                  onPressed: _scan,
+                  icon: const Icon(Icons.qr_code_scanner, size: 25),
+                  label: const Text('Escanear código de barras'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        Row(
+          children: [
+            const Expanded(
+              child: Text('Supermercados',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            ),
+            TextButton(onPressed: _openSettings, child: const Text('Abrir sites')),
+          ],
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 92,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: kStores.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 10),
+            itemBuilder: (_, i) {
+              final s = kStores[i];
+              return InkWell(
+                borderRadius: BorderRadius.circular(18),
+                onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => SitePage(store: s))),
+                child: Container(
+                  width: 112,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLowest,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: cs.outlineVariant),
+                  ),
+                  child: Column(
+                    children: [
+                      StoreLogo(store: s, size: 38),
+                      const SizedBox(height: 8),
+                      Text(s.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700)),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        if (_recentSearches.isNotEmpty) ...[
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              const Expanded(
+                child: Text('Buscas recentes',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+              ),
+              TextButton(onPressed: _openHistory, child: const Text('Ver todas')),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final term in _recentSearches.take(5))
+                ActionChip(
+                  avatar: const Icon(Icons.history, size: 18),
+                  label: Text(term),
+                  onPressed: () {
+                    _q.text = term;
+                    _search(term);
+                  },
+                ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 24),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(11),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(Icons.lightbulb_outline, color: cs.primary),
+                ),
+                const SizedBox(width: 14),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Dica para comparar melhor',
+                          style: TextStyle(fontWeight: FontWeight.w800)),
+                      SizedBox(height: 3),
+                      Text('Confira marca, peso e quantidade antes de escolher.',
+                          style: TextStyle(fontSize: 13)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _searchBar({bool compact = false, bool inHero = false}) {
+    final cs = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+      padding: inHero
+          ? EdgeInsets.zero
+          : EdgeInsets.fromLTRB(
+              compact ? 12.0 : 8.0, 8, compact ? 12.0 : 8.0, 0),
       child: Row(
         children: [
-          IconButton.filled(
-              tooltip: 'Escanear código de barras',
-              iconSize: 30,
-              onPressed: _scan,
-              icon: const Icon(Icons.qr_code_scanner)),
-          const SizedBox(width: 8),
+          if (!inHero) ...[
+            IconButton.filled(
+                tooltip: 'Escanear código de barras',
+                iconSize: 27,
+                onPressed: _scan,
+                icon: const Icon(Icons.qr_code_scanner)),
+            const SizedBox(width: 8),
+          ],
           Expanded(
             child: TextField(
               controller: _q,
               textInputAction: TextInputAction.search,
+              onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
+              style: inHero ? const TextStyle(color: Colors.black87) : null,
+              cursorColor: inHero ? const Color(0xFF18794E) : null,
               decoration: InputDecoration(
-                hintText: 'Produto ou código de barras',
-                border: const OutlineInputBorder(),
-                isDense: true,
-                suffixIcon: IconButton(
-                    tooltip: 'Limpar',
-                    icon: const Icon(Icons.clear),
-                    onPressed: () => _q.clear()),
+                hintText: 'O que você quer comparar?',
+                prefixIcon: inHero ? Icon(Icons.search, color: cs.primary) : null,
+                fillColor: inHero ? Colors.white : null,
+                hintStyle: TextStyle(color: Colors.grey.shade600),
+                suffixIcon: _q.text.isNotEmpty
+                    ? IconButton(
+                        tooltip: 'Limpar',
+                        icon: const Icon(Icons.clear),
+                        onPressed: () => setState(() => _q.clear()))
+                    : null,
               ),
             ),
           ),
           const SizedBox(width: 8),
-          IconButton.filledTonal(
-              tooltip: 'Buscar',
-              iconSize: 28,
-              onPressed: _submit,
-              icon: const Icon(Icons.search)),
+          IconButton.filled(
+            tooltip: 'Buscar',
+            iconSize: 26,
+            onPressed: _submit,
+            style: inHero
+                ? IconButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: cs.primary,
+                    minimumSize: const Size(54, 54),
+                  )
+                : null,
+            icon: const Icon(Icons.arrow_forward),
+          ),
         ],
       ),
     );
@@ -1862,7 +2195,7 @@ class _HomePageState extends State<HomePage> {
 
   Widget _shelfField() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
       child: TextField(
         controller: _shelf,
         keyboardType: const TextInputType.numberWithOptions(decimal: true),
@@ -1870,8 +2203,7 @@ class _HomePageState extends State<HomePage> {
         decoration: const InputDecoration(
           labelText: 'Preço na prateleira de onde você está (opcional)',
           prefixText: 'R\$ ',
-          border: OutlineInputBorder(),
-          isDense: true,
+          prefixIcon: Icon(Icons.sell_outlined),
         ),
       ),
     );
@@ -1880,28 +2212,43 @@ class _HomePageState extends State<HomePage> {
   Widget _productHeader() {
     final cs = Theme.of(context).colorScheme;
     final scanning = _scanCode != null;
-    final title = scanning ? (_scanName ?? 'Código $_scanCode') : _query;
+    final title =
+        scanning ? (_scanName ?? _guessName() ?? 'Código $_scanCode') : _query;
     final sub = scanning
-        ? 'Código confirmado: $_scanCode${_scanName == null ? ' · nome não localizado na base' : ' · produto identificado antes da busca'}'
+        ? 'Código lido: $_scanCode${_scanName == null ? ' · nome estimado pelos resultados' : ''}'
         : 'Resultados para a sua busca';
     return Card(
-      color: cs.secondaryContainer,
-      margin: const EdgeInsets.only(bottom: 8),
+      color: cs.primaryContainer.withValues(alpha: .72),
+      margin: const EdgeInsets.only(bottom: 12),
       child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
+        padding: const EdgeInsets.all(16),
+        child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(sub, style: const TextStyle(fontSize: 12)),
-            const SizedBox(height: 2),
-            Text(title,
-                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-            if (scanning)
-              Wrap(
-                spacing: 4,
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.primary,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(scanning ? Icons.qr_code_2 : Icons.search,
+                  color: cs.onPrimary, size: 22),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (_scanName != null && _scanName != _query)
+                  Text(sub, style: const TextStyle(fontSize: 12)),
+                  const SizedBox(height: 2),
+                  Text(title,
+                      style: const TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.w800)),
+                  if (scanning && _scanName != null && _scanName != _query)
                     TextButton.icon(
+                      style: TextButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          visualDensity: VisualDensity.compact),
                       onPressed: () {
                         _q.text = _scanName!;
                         _search(_scanName);
@@ -1909,43 +2256,55 @@ class _HomePageState extends State<HomePage> {
                       icon: const Icon(Icons.search, size: 18),
                       label: const Text('Buscar pelo nome'),
                     ),
-                  if (_scanCode != _query)
-                    TextButton.icon(
-                      onPressed: () {
-                        _q.text = _scanCode!;
-                        _search(_scanCode);
-                      },
-                      icon: const Icon(Icons.numbers, size: 18),
-                      label: const Text('Tentar pelo código'),
-                    ),
                 ],
               ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _content() {
+  Widget _emptySearchState() {
     final cs = Theme.of(context).colorScheme;
-    if (_results.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.shopping_cart_outlined, size: 64, color: cs.outline),
-              const SizedBox(height: 12),
-              Text(
-                'Escaneie o código de barras ou digite o nome do produto para comparar Good Bom, Tenda, Atacadão e Pague Menos.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: cs.onSurfaceVariant),
-              ),
-            ],
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const SizedBox(height: 24),
+        Center(
+          child: Container(
+            width: 92,
+            height: 92,
+            decoration: BoxDecoration(
+              color: cs.primaryContainer,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(Icons.manage_search, size: 48, color: cs.primary),
           ),
         ),
-      );
+        const SizedBox(height: 20),
+        const Text('Busque um produto',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 8),
+        Text(
+          'Digite o nome ou escaneie o código de barras para comparar os preços.',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 22),
+        FilledButton.icon(
+          onPressed: _scan,
+          icon: const Icon(Icons.qr_code_scanner),
+          label: const Text('Usar o scanner'),
+        ),
+      ],
+    );
+  }
+
+  Widget _content() {
+    if (_results.isEmpty) {
+      return _emptySearchState();
     }
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
@@ -2056,7 +2415,8 @@ class _HomePageState extends State<HomePage> {
           it.unit != null &&
           it.unit!.label == unitLabel &&
           (it.unit!.value - minUnit).abs() < 0.005;
-      out.add(_cmpCard(c, it, cheapPrice, cheapUnit));
+      out.add(_cmpCard(c, it, cheapPrice, cheapUnit,
+          minPrice == null ? null : it.price - minPrice));
     }
     return out;
   }
@@ -2130,28 +2490,29 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _cmpCard(_Cmp c, Item it, bool cheapPrice, bool cheapUnit) {
+  Widget _cmpCard(
+      _Cmp c, Item it, bool cheapPrice, bool cheapUnit, double? priceGap) {
     final cs = Theme.of(context).colorScheme;
     final highlight = cheapPrice || cheapUnit;
     return Card(
-      margin: const EdgeInsets.symmetric(vertical: 5),
+      margin: const EdgeInsets.symmetric(vertical: 6),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(20),
         side: BorderSide(
             color: highlight ? Colors.green.shade600 : Colors.transparent,
             width: 2),
       ),
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(20),
         onTap: () => _addToList(it),
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.all(14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  StoreLogo(store: c.store, size: 28),
+                  StoreLogo(store: c.store, size: 34),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(c.store.name,
@@ -2166,7 +2527,7 @@ class _HomePageState extends State<HomePage> {
                   child: Wrap(
                     spacing: 6,
                     children: [
-                      if (cheapPrice) _badge('Menor preço', Colors.green.shade700),
+                       if (cheapPrice) _badge('Melhor preço', Colors.green.shade700),
                       if (cheapUnit)
                         _badge('Menor R\$/${it.unit!.label}',
                             Colors.teal.shade700),
@@ -2177,18 +2538,26 @@ class _HomePageState extends State<HomePage> {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (it.img != null && it.img!.startsWith('http'))
-                    Padding(
-                      padding: const EdgeInsets.only(right: 10),
-                      child: Image.network(
-                        it.img!,
-                        width: 64,
-                        height: 64,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, __, ___) =>
-                            const SizedBox(width: 64, height: 64),
-                      ),
+                  Container(
+                    width: 78,
+                    height: 78,
+                    margin: const EdgeInsets.only(right: 12),
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: cs.outlineVariant),
                     ),
+                    child: it.img != null && it.img!.startsWith('http')
+                        ? Image.network(
+                            it.img!,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => Icon(
+                                Icons.inventory_2_outlined,
+                                color: cs.outline),
+                          )
+                        : Icon(Icons.inventory_2_outlined, color: cs.outline),
+                  ),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2197,12 +2566,6 @@ class _HomePageState extends State<HomePage> {
                             maxLines: 3,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 14)),
-                        for (final e in it.extra)
-                          Text(e,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: 12, color: cs.onSurfaceVariant)),
                         if (it.unavailable)
                           Text('Indisponível',
                               style: TextStyle(
@@ -2232,10 +2595,41 @@ class _HomePageState extends State<HomePage> {
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
                                 color: cs.primary)),
+                      if (priceGap != null && priceGap > .005)
+                        Text('+${brl(priceGap)}',
+                            style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurfaceVariant)),
                     ],
                   ),
                 ],
               ),
+              if (it.extra.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(top: 10),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: cs.secondaryContainer.withValues(alpha: .55),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Preços por quantidade',
+                          style: TextStyle(
+                              fontSize: 11, fontWeight: FontWeight.w800)),
+                      for (final e in it.extra)
+                        Text(e,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 12, color: cs.onSurfaceVariant)),
+                    ],
+                  ),
+                ),
               Align(
                 alignment: Alignment.centerRight,
                 child: Wrap(
@@ -2465,11 +2859,6 @@ class _HomePageState extends State<HomePage> {
       default:
         status = '';
     }
-    final digits = (r.cep ?? '').replaceAll(RegExp(r'\D'), '');
-    final mine = _cep.replaceAll(RegExp(r'\D'), '');
-    final showCep = s.needsLocation && digits.isNotEmpty && r.items.isNotEmpty;
-    final cepDiffers = showCep && digits != mine;
-
     return Padding(
       padding: const EdgeInsets.only(top: 12, bottom: 4),
       child: Column(
@@ -2494,14 +2883,6 @@ class _HomePageState extends State<HomePage> {
                       style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12))),
             ],
           ),
-          if (cepDiffers)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                'Atenção: o site mostra preços para o CEP ${r.cep}, não para $_cep. Ajuste em Configurar mercados (engrenagem).',
-                style: TextStyle(color: Colors.orange.shade800, fontSize: 12),
-              ),
-            ),
         ],
       ),
     );
@@ -2676,6 +3057,96 @@ class _HomePageState extends State<HomePage> {
 }
 
 // ---------------------------------------------------------------------------
+// Histórico de buscas
+// ---------------------------------------------------------------------------
+
+class HistoryPage extends StatelessWidget {
+  final List<String> searches;
+  final Future<void> Function() onClear;
+  final ValueChanged<String> onSearch;
+
+  const HistoryPage({
+    super.key,
+    required this.searches,
+    required this.onClear,
+    required this.onSearch,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Histórico'),
+        actions: [
+          if (searches.isNotEmpty)
+            TextButton(
+              onPressed: () async {
+                await onClear();
+                if (context.mounted) Navigator.of(context).pop();
+              },
+              child: const Text('Limpar'),
+            ),
+        ],
+      ),
+      body: searches.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 88,
+                      height: 88,
+                      decoration: BoxDecoration(
+                          color: cs.primaryContainer, shape: BoxShape.circle),
+                      child: Icon(Icons.history, size: 44, color: cs.primary),
+                    ),
+                    const SizedBox(height: 18),
+                    const Text('Nenhuma busca recente',
+                        style: TextStyle(
+                            fontSize: 20, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 6),
+                    Text('Seus últimos produtos pesquisados aparecerão aqui.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: cs.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+            )
+          : ListView.separated(
+              padding: const EdgeInsets.all(16),
+              itemCount: searches.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (_, i) {
+                final term = searches[i];
+                return Card(
+                  child: ListTile(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                    leading: Container(
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        color: cs.secondaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(Icons.history, size: 20),
+                    ),
+                    title: Text(term,
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: const Text('Toque para buscar novamente'),
+                    trailing: const Icon(Icons.north_west, size: 20),
+                    onTap: () => onSearch(term),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Scanner
 // ---------------------------------------------------------------------------
 
@@ -2694,50 +3165,10 @@ class _ScanPageState extends State<ScanPage> {
       BarcodeFormat.upcA,
       BarcodeFormat.upcE,
     ],
-    detectionSpeed: DetectionSpeed.unrestricted,
+    detectionSpeed: DetectionSpeed.noDuplicates,
   );
   bool _done = false;
-  String? _candidate;
-  int _candidateHits = 0;
-  DateTime? _candidateAt;
-
-  String? _confirmedValue(Barcode barcode) {
-    var value = _onlyDigits(barcode.rawValue ?? '');
-    if (value.isEmpty) return null;
-    if (barcode.format == BarcodeFormat.upcE) {
-      value = _expandUpcE(value) ?? '';
-    }
-    if (!_validGtin(value)) return null;
-    return value;
-  }
-
-  void _detect(BarcodeCapture capture) {
-    if (_done) return;
-    final now = DateTime.now();
-    for (final barcode in capture.barcodes) {
-      final value = _confirmedValue(barcode);
-      if (value == null) continue;
-      final recent = _candidateAt != null &&
-          now.difference(_candidateAt!) < const Duration(seconds: 2);
-      if (_candidate == value && recent) {
-        _candidateHits++;
-      } else {
-        _candidate = value;
-        _candidateHits = 1;
-      }
-      _candidateAt = now;
-      if (mounted) setState(() {});
-      // Duas leituras iguais e um dígito verificador válido evitam aceitar
-      // um número incompleto ou lido de outro código ao fundo.
-      if (_candidateHits >= 2) {
-        _done = true;
-        _c.stop();
-        HapticFeedback.mediumImpact();
-        Navigator.of(context).pop(value);
-      }
-      break;
-    }
-  }
+  bool _torchOn = false;
 
   @override
   void dispose() {
@@ -2748,169 +3179,233 @@ class _ScanPageState extends State<ScanPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: Colors.black,
       appBar: AppBar(
-        title: const Text('Aponte para o código de barras'),
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: const Text('Escanear produto'),
+        titleTextStyle: const TextStyle(
+            color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800),
         actions: [
           IconButton(
-              tooltip: 'Lanterna',
-              icon: const Icon(Icons.flashlight_on_outlined),
-              onPressed: () => _c.toggleTorch()),
+            tooltip: 'Lanterna',
+            icon: Icon(_torchOn
+                ? Icons.flashlight_on
+                : Icons.flashlight_on_outlined),
+            onPressed: () {
+              _c.toggleTorch();
+              setState(() => _torchOn = !_torchOn);
+            },
+          ),
         ],
       ),
-      body: LayoutBuilder(
-        builder: (context, box) {
-          final scanWidth = box.maxWidth > 340 ? 300.0 : box.maxWidth - 40;
-          final scanRect = Rect.fromCenter(
-            center: Offset(box.maxWidth / 2, box.maxHeight / 2),
-            width: scanWidth,
-            height: 150,
-          );
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              MobileScanner(
-                controller: _c,
-                scanWindow: scanRect,
-                errorBuilder: (context, error, child) {
-                  final msg = error.errorDetails?.message ?? '';
-                  return ColoredBox(
-                    color: Theme.of(context).scaffoldBackgroundColor,
-                    child: Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.error_outline, size: 48),
-                            const SizedBox(height: 12),
-                            const Text('Não foi possível abrir a câmera',
-                                style: TextStyle(
-                                    fontSize: 16, fontWeight: FontWeight.w700)),
-                            const SizedBox(height: 8),
-                            SelectableText(
-                                'Motivo: ${error.errorCode.name} $msg',
-                                textAlign: TextAlign.center),
-                            const SizedBox(height: 16),
-                            FilledButton(
-                                onPressed: () => openAppSettings(),
-                                child: const Text('Abrir configurações do app')),
-                            TextButton(
-                                onPressed: () => _c.start(),
-                                child: const Text('Tentar de novo')),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
-                onDetect: _detect,
-              ),
-              Positioned.fromRect(
-                rect: scanRect,
-                child: IgnorePointer(
-                  child: Container(
-                    decoration: BoxDecoration(
-                      border: Border.all(color: Colors.white, width: 3),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                left: 20,
-                right: 20,
-                bottom: 32,
-                child: Card(
-                  color: Colors.black.withOpacity(0.72),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          MobileScanner(
+            controller: _c,
+            errorBuilder: (context, error, child) {
+              final msg = error.errorDetails?.message ?? '';
+              return ColoredBox(
+                color: Theme.of(context).scaffoldBackgroundColor,
+                child: Center(
                   child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      _candidate == null
-                          ? 'Centralize somente um código dentro do quadro e mantenha o celular firme.'
-                          : 'Confirmando ${_candidate!}...',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white, fontSize: 14),
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.no_photography_outlined, size: 52),
+                        const SizedBox(height: 12),
+                        const Text('Não foi possível abrir a câmera',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                fontSize: 18, fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 8),
+                        SelectableText('Motivo: ${error.errorCode.name} $msg',
+                            textAlign: TextAlign.center),
+                        const SizedBox(height: 18),
+                        FilledButton.icon(
+                            onPressed: () => openAppSettings(),
+                            icon: const Icon(Icons.settings_outlined),
+                            label: const Text('Abrir configurações do app')),
+                        TextButton(
+                            onPressed: () => _c.start(),
+                            child: const Text('Tentar de novo')),
+                      ],
                     ),
                   ),
                 ),
+              );
+            },
+            onDetect: (capture) {
+              if (_done) return;
+              for (final b in capture.barcodes) {
+                final v = b.rawValue;
+                if (v != null && v.isNotEmpty) {
+                  _done = true;
+                  HapticFeedback.mediumImpact();
+                  setState(() {});
+                  Future<void>.delayed(const Duration(milliseconds: 220), () {
+                    if (mounted) Navigator.of(context).pop(v);
+                  });
+                  break;
+                }
+              }
+            },
+          ),
+          IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.black.withValues(alpha: .52),
+                    Colors.transparent,
+                    Colors.transparent,
+                    Colors.black.withValues(alpha: .74),
+                  ],
+                  stops: const [0, .28, .58, 1],
+                ),
               ),
-            ],
-          );
-        },
+            ),
+          ),
+          Align(
+            alignment: const Alignment(0, -.18),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              width: 292,
+              height: 170,
+              decoration: BoxDecoration(
+                color: Colors.transparent,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                    color: _done ? const Color(0xFF6EE7A8) : Colors.white,
+                    width: 3),
+                boxShadow: const [
+                  BoxShadow(color: Colors.black38, blurRadius: 18),
+                ],
+              ),
+              child: Center(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 160),
+                  child: _done
+                      ? const Icon(Icons.check_circle,
+                          key: ValueKey('ok'),
+                          color: Color(0xFF6EE7A8),
+                          size: 58)
+                      : Container(
+                          key: const ValueKey('line'),
+                          height: 2,
+                          margin: const EdgeInsets.symmetric(horizontal: 24),
+                          color: const Color(0xFF6EE7A8),
+                        ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 24,
+            right: 24,
+            bottom: 32,
+            child: SafeArea(
+              top: false,
+              child: Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: .72),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.white24),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(_done ? Icons.check_circle : Icons.qr_code_scanner,
+                        color: _done
+                            ? const Color(0xFF6EE7A8)
+                            : Colors.white),
+                    const SizedBox(height: 8),
+                    Text(
+                      _done
+                          ? 'Código identificado!'
+                          : 'Posicione o código dentro da moldura',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800),
+                    ),
+                    if (!_done) ...[
+                      const SizedBox(height: 4),
+                      const Text('Evite reflexos e mantenha o celular firme.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.white70, fontSize: 12)),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
 // ---------------------------------------------------------------------------
-// Configuração dos mercados (CEP / loja)
+// Acesso direto aos mercados
 // ---------------------------------------------------------------------------
 
-class SettingsPage extends StatefulWidget {
-  final String cep;
-  const SettingsPage({super.key, required this.cep});
-
-  @override
-  State<SettingsPage> createState() => _SettingsPageState();
-}
-
-class _SettingsPageState extends State<SettingsPage> {
-  late final TextEditingController _cepC = TextEditingController(text: widget.cep);
-
-  Future<void> _saveCep(String v) async {
-    final p = await SharedPreferences.getInstance();
-    await p.setString('cep', v.trim());
-  }
-
-  @override
-  void dispose() {
-    _cepC.dispose();
-    super.dispose();
-  }
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key});
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('Configurar mercados')),
+      appBar: AppBar(title: const Text('Abrir mercados')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text(
-            'Atacadão, Pague Menos e Tenda mostram preços conforme o CEP/loja escolhidos no próprio site. Faça isso uma vez em cada um: abra o site, informe o CEP e volte.',
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _cepC,
-            onChanged: _saveCep,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: 'Meu CEP',
-              border: OutlineInputBorder(),
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: cs.primaryContainer.withValues(alpha: .65),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.location_on_outlined),
+                SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Abra cada mercado e digite o CEP diretamente no site. A escolha de loja fica salva pelo próprio supermercado.',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: 8),
-          FilledButton.tonal(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: _cepC.text.trim()));
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('CEP copiado')));
-            },
-            child: const Text('Copiar CEP (para colar no site)'),
-          ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 18),
           for (final s in kStores)
-            Card(
-              child: ListTile(
-                leading: StoreLogo(store: s, size: 40),
-                title: Text(s.name),
-                subtitle: Text(s.id == 'goodbom'
-                    ? 'Já fixo na loja de Mogi Mirim'
-                    : 'Toque para abrir e definir CEP/loja'),
-                trailing: const Icon(Icons.open_in_new),
-                onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                    builder: (_) =>
-                        SitePage(store: s, cep: _cepC.text.trim()))),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Card(
+                child: ListTile(
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  leading: StoreLogo(store: s, size: 44),
+                  title: Text(s.name,
+                      style: const TextStyle(fontWeight: FontWeight.w800)),
+                  subtitle: Text(s.id == 'goodbom'
+                      ? 'Loja de Mogi Mirim já selecionada'
+                      : 'Abra e informe seu CEP no site'),
+                  trailing: Icon(Icons.arrow_forward_ios,
+                      size: 18, color: cs.onSurfaceVariant),
+                  onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => SitePage(store: s))),
+                ),
               ),
             ),
         ],
@@ -2921,8 +3416,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
 class SitePage extends StatefulWidget {
   final Store store;
-  final String cep;
-  const SitePage({super.key, required this.store, required this.cep});
+  const SitePage({super.key, required this.store});
 
   @override
   State<SitePage> createState() => _SitePageState();
@@ -2940,15 +3434,6 @@ class _SitePageState extends State<SitePage> {
       appBar: AppBar(
         title: Text(widget.store.name),
         actions: [
-          TextButton(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: widget.cep));
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('CEP ${widget.cep} copiado')));
-            },
-            child: const Text('Copiar CEP'),
-          ),
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('Concluído'),
